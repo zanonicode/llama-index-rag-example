@@ -1,0 +1,253 @@
+name: dataops-knowledge-hub
+
+services:
+  # ─────────────────────────────────────────────────────────────
+  # Ledger — PostgreSQL (structured / transactional)
+  # ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: dataops-postgres
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      # Mount the SQL file specifically — mounting the whole scripts dir would
+      # cause Postgres' entrypoint to also try to execute the *.sh files in it.
+      - ./infra/scripts/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Events / Logs — MongoDB (semi-structured)
+  # ─────────────────────────────────────────────────────────────
+  mongo:
+    image: mongo:7
+    container_name: dataops-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Memory — Qdrant (vector DB, semantic search)
+  # ─────────────────────────────────────────────────────────────
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: dataops-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"   # HTTP
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    # NOTE: no healthcheck. The qdrant image is distroless — no shell,
+    # no wget/curl — and the binary has no self-probe subcommand.
+    # Dependents use `condition: service_started`; the python qdrant
+    # client retries connection failures internally.
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Brain — Neo4j (graph DB, relationships & lineage)
+  # ─────────────────────────────────────────────────────────────
+  neo4j:
+    image: neo4j:5-community
+    container_name: dataops-neo4j
+    restart: unless-stopped
+    # NOTE: deliberately NO `env_file: .env` — Neo4j interprets every
+    # NEO4J_* env var as a config setting after stripping the prefix.
+    # Letting .env's NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD leak in
+    # makes Neo4j try to set config keys named URI/USER/PASSWORD and
+    # fail strict validation. Credentials come in via compose-side
+    # interpolation below.
+    ports:
+      - "7474:7474"   # Browser UI
+      - "7687:7687"   # Bolt
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER}/${NEO4J_PASSWORD}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u ${NEO4J_USER} -p ${NEO4J_PASSWORD} 'RETURN 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 45s
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Data Lake — SeaweedFS (S3-compatible object storage)
+  # ─────────────────────────────────────────────────────────────
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: dataops-seaweedfs
+    restart: unless-stopped
+    command: server -s3 -dir=/data
+    ports:
+      - "8333:8333"   # S3 API
+      - "9333:9333"   # Master
+      - "8080:8080"   # Volume server
+      - "8888:8888"   # Filer
+    volumes:
+      - seaweedfs_data:/data
+    healthcheck:
+      # busybox wget in the seaweedfs image resolves `localhost` to ::1
+      # first, but seaweedfs binds 9333 to 127.0.0.1 (IPv4) — so the v6
+      # attempt is refused. Forcing the v4 literal works.
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:9333/cluster/status || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # API — FastAPI app exposing the RouterEngine over HTTP.
+  # ─────────────────────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dataops-app
+    env_file: .env
+    environment:
+      # Compose-DNS hostnames override the .env values (which target localhost
+      # for host-side dev tools).
+      POSTGRES_HOST: postgres
+      MONGO_HOST: mongo
+      QDRANT_HOST: qdrant
+      NEO4J_URI: bolt://neo4j:7687
+      SEAWEEDFS_HOST: seaweedfs
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      qdrant:
+        condition: service_started   # no healthcheck on the distroless image
+      neo4j:
+        condition: service_healthy
+    networks:
+      - dataops-network
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────────
+  # Data generator — continuous loop that writes correlated data
+  # to Postgres, Mongo and SeaweedFS. Lives next to the infra so
+  # the system always looks "alive" when you boot it.
+  # ─────────────────────────────────────────────────────────────
+  data-generator:
+    build:
+      context: ./generator
+      dockerfile: Dockerfile
+    container_name: dataops-data-generator
+    env_file: .env
+    environment:
+      # Compose-DNS hostnames override the .env values (which target
+      # localhost for host-side tools like psql / mongosh).
+      POSTGRES_HOST: postgres
+      MONGO_HOST: mongo
+      SEAWEEDFS_HOST: seaweedfs
+      GENERATOR_INTERVAL_SECONDS: "30"
+      # SeaweedFS doesn't validate creds but boto3 requires them set.
+      AWS_ACCESS_KEY_ID: any
+      AWS_SECRET_ACCESS_KEY: any
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      init-seaweedfs:
+        condition: service_completed_successfully
+    networks:
+      - dataops-network
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────────
+  # One-shot init — seed Neo4j graph (Brain)
+  # Uses the neo4j image because it ships cypher-shell.
+  # ─────────────────────────────────────────────────────────────
+  init-neo4j:
+    image: neo4j:5-community
+    container_name: dataops-init-neo4j
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      NEO4J_ADDRESS: bolt://neo4j:7687
+    volumes:
+      - ./infra/scripts:/scripts:ro
+    entrypoint: ["/bin/bash", "/scripts/seed-neo4j.sh"]
+    restart: "no"
+    networks:
+      - dataops-network
+
+  # ─────────────────────────────────────────────────────────────
+  # One-shot init — create the SeaweedFS S3 bucket.
+  # Uses the aws-cli image; SeaweedFS doesn't validate creds but
+  # the SDK requires them to be set.
+  # ─────────────────────────────────────────────────────────────
+  init-seaweedfs:
+    image: amazon/aws-cli:latest
+    container_name: dataops-init-seaweedfs
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      AWS_ACCESS_KEY_ID: any
+      AWS_SECRET_ACCESS_KEY: any
+      AWS_DEFAULT_REGION: us-east-1
+    volumes:
+      - ./infra/scripts:/scripts:ro
+    entrypoint: ["/bin/sh", "/scripts/init-seaweedfs.sh"]
+    restart: "no"
+    networks:
+      - dataops-network
+
+# ─────────────────────────────────────────────────────────────
+# Named volumes — persist data across `docker compose down`
+# ─────────────────────────────────────────────────────────────
+volumes:
+  pg_data:
+  mongo_data:
+  qdrant_data:
+  neo4j_data:
+  neo4j_logs:
+  seaweedfs_data:
+
+# ─────────────────────────────────────────────────────────────
+# Network — single bridge so all services resolve each other by name
+# ─────────────────────────────────────────────────────────────
+networks:
+  dataops-network:
+    driver: bridge
+    name: dataops-network
